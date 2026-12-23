@@ -1,0 +1,70 @@
+[package]
+name = "crisper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Blazingly fast, zero-JS, zero-WebView fridge inventory, waste-prevention, and recipe decision app built with Dioxus Native (Blitz + WGPU)."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "crisper"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "crisper"
+path = "src/main.rs"
+
+[dependencies]
+# Dioxus Native (pure Rust: Blitz + Stylo + Taffy + Parley + Vello GPU via wgpu — NO WebView, NO JS)
+dioxus-native = { version = "0.8.0-alpha.4", default-features = false, features = [
+    "accessibility",
+    "html",
+    "svg",
+    "system-fonts",
+    "file-dialog",
+    "vello-gpu",
+    "text-transform-icu",
+    "apple-font-embolden",
+] }
+dioxus-vdom = "0.8.0-alpha.4"
+dioxus-vdom-macro = "0.8.0-alpha.4"
+dioxus-hooks = "0.8.0-alpha.4"
+dioxus-signals = "0.8.0-alpha.4"
+dioxus-html = { version = "0.8.0-alpha.4", default-features = false }
+dioxus-document = { version = "0.8.0-alpha.4", default-features = false }
+
+# Persistence (embedded SQLite, bundled for Android/iOS compatibility)
+rusqlite = { version = "0.33.0", features = ["bundled"] }
+
+# Data, dates, IDs, errors
+chrono = { version = "0.4.46", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+
+# Pure-Rust image loading for barcode decoding & local visual recognition
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+
+# Async runtime & HTTP client (optional Open Food Facts barcode lookup, pure-Rust rustls)
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "time"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["default-tls", "json"] }
+
+# Platform data directories
+directories = "6.0.0"
+
+# Desktop-only native file dialog for loading barcode/produce photos
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+rfd = "0.17.2"
+
+# Android native activity hook
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

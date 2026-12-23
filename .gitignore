@@ -1,0 +1,27 @@
+# Rust & Dioxus build artifacts
+/target/
+*.apk
+*.aab
+
+# Android / Gradle local & signing secrets
+*.jks
+*.keystore
+local.properties
+.gradle/
+android/build/
+
+# Local SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# Environment & secrets
+.env
+*.env
+
+# OS / Editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

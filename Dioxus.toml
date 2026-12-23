@@ -1,0 +1,25 @@
+[application]
+name = "crisper"
+default_platform = "desktop"
+android_main_activity = "android/MainActivity.kt"
+
+[bundle]
+identifier = "app.crisper.fridge"
+publisher = "Crisper"
+copyright = "Copyright 2026 Crisper"
+category = "Lifestyle"
+short_description = "Zero-WebView fridge inventory & recipe decision app"
+long_description = "Track fridge expiration dates, prevent food waste, scan barcodes or recognize products by photo, and get smart recipe and grocery suggestions powered by a local Rust decision model."
+
+[android]
+min_sdk = 26
+
+[android.permissions]
+"android.permission.CAMERA" = { description = "Scan barcodes and recognize products by photo" }
+"android.permission.INTERNET" = { description = "Look up product info by barcode" }
+"android.permission.POST_NOTIFICATIONS" = { description = "Send expiration reminders" }
+"android.permission.SCHEDULE_EXACT_ALARM" = { description = "Schedule daily expiration checks" }
+"android.permission.RECEIVE_BOOT_COMPLETED" = { description = "Restore expiration reminders after device restart" }
+
+[ios]
+deployment_target = "16.0"
