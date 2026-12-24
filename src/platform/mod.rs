@@ -178,6 +178,20 @@ pub fn open_numeric_date_picker(initial_iso: &str) -> bool {
     }
 }
 
+/// Launches the unified Quick Scan session (barcode -> background lookup -> expiry date OCR).
+pub fn start_quick_scan() -> bool {
+    barcode_slot().reset();
+    date_slot().reset();
+    #[cfg(target_os = "android")]
+    {
+        return android_jni::start_quick_scan().is_ok();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
 /// Launches the native live camera expiration date scanner (ML Kit OCR -> Rust parser).
 pub fn start_expiry_date_scan() -> bool {
     date_slot().reset();
@@ -341,6 +355,14 @@ mod android_jni {
     pub fn start_barcode_scan() -> Result<(), String> {
         with_activity(|env, activity| {
             env.call_method(activity, "startBarcodeScan", "()V", &[])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn start_quick_scan() -> Result<(), String> {
+        with_activity(|env, activity| {
+            env.call_method(activity, "startQuickScan", "()V", &[])
                 .map_err(|e| e.to_string())?;
             Ok(())
         })

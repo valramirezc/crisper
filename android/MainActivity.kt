@@ -58,12 +58,19 @@ class MainActivity : NativeActivity() {
     private external fun onDatePickerCancelled()
     private external fun parseExpiryDate(rawText: String): String?
 
-    private enum class ScanMode { BARCODE, EXPIRY_DATE }
+    private enum class ScanMode { BARCODE, EXPIRY_DATE, QUICK_SCAN }
 
+    @Volatile
     private var activeScanMode: ScanMode = ScanMode.BARCODE
+    @Volatile
+    private var isQuickScanSession: Boolean = false
     private var pendingScanMode: ScanMode = ScanMode.BARCODE
+    private val quickBarcodePhaseDone = AtomicBoolean(false)
+
     private var scannerDialog: Dialog? = null
     private var hintLabel: TextView? = null
+    private var guideView: View? = null
+    private var skipButton: Button? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
@@ -318,7 +325,7 @@ class MainActivity : NativeActivity() {
         }
     }
 
-    // --- Shared Camera2 scanner (Barcode OR Expiration Date OCR) ---
+    // --- Shared Camera2 scanner (Barcode, Expiry Date OCR, or Quick Scan combo) ---
 
     fun startBarcodeScan() {
         requestCameraAndScan(ScanMode.BARCODE)
@@ -328,11 +335,15 @@ class MainActivity : NativeActivity() {
         requestCameraAndScan(ScanMode.EXPIRY_DATE)
     }
 
+    fun startQuickScan() {
+        requestCameraAndScan(ScanMode.QUICK_SCAN)
+    }
+
     private fun requestCameraAndScan(mode: ScanMode) {
         runOnUiThread {
             safeCall("requestCameraAndScan") {
                 if (isFinishing || isDestroyed) {
-                    notifyCancel(mode)
+                    notifyCancelForSession(mode, quickBarcodeDone = false)
                     return@safeCall
                 }
                 pendingScanMode = mode
@@ -345,10 +356,16 @@ class MainActivity : NativeActivity() {
         }
     }
 
-    private fun notifyCancel(mode: ScanMode) {
-        when (mode) {
+    private fun notifyCancelForSession(initialMode: ScanMode, quickBarcodeDone: Boolean) {
+        when (initialMode) {
             ScanMode.BARCODE -> safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
             ScanMode.EXPIRY_DATE -> safeCall("onDatePickerCancelled") { onDatePickerCancelled() }
+            ScanMode.QUICK_SCAN -> {
+                if (!quickBarcodeDone) {
+                    safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
+                }
+                safeCall("onDatePickerCancelled") { onDatePickerCancelled() }
+            }
         }
     }
 
@@ -365,20 +382,28 @@ class MainActivity : NativeActivity() {
                     safeCall("showScannerDialogAfterPermission") { showScannerDialog(mode) }
                 }
             } else {
-                notifyCancel(mode)
+                notifyCancelForSession(mode, quickBarcodeDone = false)
             }
         }
     }
 
-    private fun showScannerDialog(mode: ScanMode) {
+    private fun showScannerDialog(requestedMode: ScanMode) {
         closeScanner(notifyCancel = false)
-        activeScanMode = mode
+
+        val quick = requestedMode == ScanMode.QUICK_SCAN
+        val startPhase = if (requestedMode == ScanMode.EXPIRY_DATE) ScanMode.EXPIRY_DATE else ScanMode.BARCODE
+
+        isQuickScanSession = quick
+        quickBarcodePhaseDone.set(false)
+        activeScanMode = startPhase
         scanFinished.set(false)
         decodeInFlight.set(false)
         lastOcrCandidate = null
         lastOcrStreak = 0
+        lastDecodeMs = 0L
 
-        if (mode == ScanMode.EXPIRY_DATE) {
+        // Pre-warm ML Kit recognizer during QUICK_SCAN so Phase 2 starts with zero lag
+        if (startPhase == ScanMode.EXPIRY_DATE || quick) {
             textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         }
 
@@ -406,15 +431,16 @@ class MainActivity : NativeActivity() {
                 cornerRadius = 16 * density
             }
         }
-        val guideW = (resources.displayMetrics.widthPixels * if (mode == ScanMode.EXPIRY_DATE) 0.86f else 0.80f).toInt()
-        val guideH = ((if (mode == ScanMode.EXPIRY_DATE) 96 else 160) * density).toInt()
+        val guideW = (resources.displayMetrics.widthPixels * if (startPhase == ScanMode.EXPIRY_DATE) 0.86f else 0.80f).toInt()
+        val guideH = ((if (startPhase == ScanMode.EXPIRY_DATE) 96 else 160) * density).toInt()
         root.addView(guide, FrameLayout.LayoutParams(guideW, guideH, Gravity.CENTER))
+        guideView = guide
 
         val hint = TextView(this).apply {
-            text = if (mode == ScanMode.EXPIRY_DATE) {
-                "Point at the printed expiration date"
-            } else {
-                "Hold barcode steady inside the green frame"
+            text = when {
+                quick -> "Step 1/2 — Point at the barcode"
+                startPhase == ScanMode.EXPIRY_DATE -> "Point at the printed expiration date"
+                else -> "Hold barcode steady inside the green frame"
             }
             setTextColor(Color.WHITE)
             textSize = 15f
@@ -432,20 +458,53 @@ class MainActivity : NativeActivity() {
             )
         )
 
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
         val cancelBtn = Button(this).apply {
             text = "Cancel"
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#CC16241E"))
+            setPadding((22 * density).toInt(), (10 * density).toInt(), (22 * density).toInt(), (10 * density).toInt())
             setOnClickListener { closeScanner(notifyCancel = true) }
         }
-        val btnParams = FrameLayout.LayoutParams(
-            (180 * density).toInt(),
+        btnRow.addView(cancelBtn)
+
+        if (quick) {
+            val skipBtn = Button(this).apply {
+                text = "Skip → Date"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#CC1B7455"))
+                setPadding((20 * density).toInt(), (10 * density).toInt(), (20 * density).toInt(), (10 * density).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    leftMargin = (12 * density).toInt()
+                }
+                setOnClickListener {
+                    if (quickBarcodePhaseDone.compareAndSet(false, true)) {
+                        safeCall("onBarcodeCancelledForSkip") { onBarcodeCancelled() }
+                        transitionToExpiryPhase(bannerText = "Step 2/2 — Point at the expiration date")
+                    }
+                }
+            }
+            skipButton = skipBtn
+            btnRow.addView(skipBtn)
+        } else {
+            skipButton = null
+        }
+
+        val rowParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         ).apply {
             bottomMargin = botPad
         }
-        root.addView(cancelBtn, btnParams)
+        root.addView(btnRow, rowParams)
 
         val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
             setContentView(root)
@@ -453,7 +512,8 @@ class MainActivity : NativeActivity() {
             setOnDismissListener {
                 releaseCamera()
                 if (scanFinished.compareAndSet(false, true)) {
-                    notifyCancel(activeScanMode)
+                    val sessionMode = if (isQuickScanSession) ScanMode.QUICK_SCAN else activeScanMode
+                    notifyCancelForSession(sessionMode, quickBarcodePhaseDone.get())
                 }
             }
         }
@@ -461,7 +521,7 @@ class MainActivity : NativeActivity() {
 
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                openCamera(textureView, root, mode)
+                openCamera(textureView, root)
             }
             override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
@@ -477,8 +537,31 @@ class MainActivity : NativeActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         )
         if (textureView.isAvailable) {
-            openCamera(textureView, root, mode)
+            openCamera(textureView, root)
         }
+    }
+
+    private fun transitionToExpiryPhase(bannerText: String) {
+        val density = resources.displayMetrics.density
+        if (textRecognizer == null) {
+            textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        }
+        lastOcrCandidate = null
+        lastOcrStreak = 0
+        lastDecodeMs = System.currentTimeMillis() + 200L
+
+        guideView?.let { gv ->
+            val params = gv.layoutParams as? FrameLayout.LayoutParams
+            if (params != null) {
+                params.width = (resources.displayMetrics.widthPixels * 0.86f).toInt()
+                params.height = (96 * density).toInt()
+                gv.layoutParams = params
+            }
+        }
+        skipButton?.visibility = View.GONE
+        hintLabel?.text = bannerText
+        activeScanMode = ScanMode.EXPIRY_DATE
+        scanFinished.set(false)
     }
 
     private fun sensorRotationDegrees(chars: CameraCharacteristics): Int {
@@ -499,7 +582,7 @@ class MainActivity : NativeActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun openCamera(textureView: TextureView, feedbackView: View, mode: ScanMode) {
+    private fun openCamera(textureView: TextureView, feedbackView: View) {
         if (cameraDevice != null || scanFinished.get()) return
         try {
             val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -516,7 +599,7 @@ class MainActivity : NativeActivity() {
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
             val chosen = chooseScanSize(sizes)
-            Log.i(TAG, "Opening camera ($mode) $cameraId at ${chosen.width}x${chosen.height} rot=$rotationDeg")
+            Log.i(TAG, "Opening camera (quick=$isQuickScanSession, mode=$activeScanMode) $cameraId at ${chosen.width}x${chosen.height} rot=$rotationDeg")
 
             val thread = HandlerThread("crisper-camera").also { it.start() }
             cameraThread = thread
@@ -533,15 +616,16 @@ class MainActivity : NativeActivity() {
                     null
                 } ?: return@setOnImageAvailableListener
 
+                val curMode = activeScanMode
                 val now = System.currentTimeMillis()
-                val minInterval = if (mode == ScanMode.EXPIRY_DATE) 180L else 90L
+                val minInterval = if (curMode == ScanMode.EXPIRY_DATE) 180L else 90L
                 if (scanFinished.get() || now - lastDecodeMs < minInterval || !decodeInFlight.compareAndSet(false, true)) {
                     try { img.close() } catch (_: Throwable) {}
                     return@setOnImageAvailableListener
                 }
                 lastDecodeMs = now
 
-                if (mode == ScanMode.BARCODE) {
+                if (curMode == ScanMode.BARCODE) {
                     try {
                         val yBytes = extractYPlane(img.planes[0], img.width, img.height)
                         val code = try {
@@ -551,13 +635,25 @@ class MainActivity : NativeActivity() {
                             null
                         }
                         if (!code.isNullOrEmpty() && scanFinished.compareAndSet(false, true)) {
-                            Log.i(TAG, "Decoded barcode: $code")
-                            runOnUiThread {
-                                safeCall("onBarcodeResult") {
-                                    feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                                    onBarcodeResult(code)
+                            Log.i(TAG, "Decoded barcode: $code (quick=$isQuickScanSession)")
+                            if (isQuickScanSession && quickBarcodePhaseDone.compareAndSet(false, true)) {
+                                runOnUiThread {
+                                    safeCall("quickBarcodeHit") {
+                                        feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                        onBarcodeResult(code)
+                                        transitionToExpiryPhase(
+                                            bannerText = "✓ $code — Step 2/2: Point at expiry date"
+                                        )
+                                    }
                                 }
-                                closeScanner(notifyCancel = false)
+                            } else {
+                                runOnUiThread {
+                                    safeCall("onBarcodeResult") {
+                                        feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                        onBarcodeResult(code)
+                                    }
+                                    closeScanner(notifyCancel = false)
+                                }
                             }
                         }
                     } catch (t: Throwable) {
@@ -577,7 +673,7 @@ class MainActivity : NativeActivity() {
                         val inputImage = InputImage.fromMediaImage(img, rotationDeg)
                         recognizer.process(inputImage)
                             .addOnSuccessListener { visionText ->
-                                if (scanFinished.get()) return@addOnSuccessListener
+                                if (scanFinished.get() || activeScanMode != ScanMode.EXPIRY_DATE) return@addOnSuccessListener
                                 val raw = visionText.text
                                 if (raw.isBlank()) return@addOnSuccessListener
                                 val parsed = try {
@@ -728,11 +824,14 @@ class MainActivity : NativeActivity() {
     }
 
     private fun closeScanner(notifyCancel: Boolean) {
-        val mode = activeScanMode
+        val sessionMode = if (isQuickScanSession) ScanMode.QUICK_SCAN else activeScanMode
+        val bcDone = quickBarcodePhaseDone.get()
         releaseCamera()
         val d = scannerDialog
         scannerDialog = null
         hintLabel = null
+        guideView = null
+        skipButton = null
         if (!notifyCancel) {
             scanFinished.set(true)
         }
@@ -740,7 +839,7 @@ class MainActivity : NativeActivity() {
             safeCall("dismissScanner") { d.dismiss() }
         }
         if (notifyCancel && scanFinished.compareAndSet(false, true)) {
-            notifyCancel(mode)
+            notifyCancelForSession(sessionMode, bcDone)
         }
     }
 

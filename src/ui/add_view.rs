@@ -1,8 +1,9 @@
 use crate::domain::{FridgeItem, FridgeZone, ItemCategory, ItemSource};
+use crate::input::barcode::{format_qty, lookup_barcode_with_keys, parse_manual_quantity};
 use crate::input::{PRODUCE_QUICK_PICKS, validate_check_digit};
 use crate::platform::{
-    BarcodeScanEvent, is_android, open_numeric_date_picker, run_on_tokio,
-    start_live_barcode_scan, wait_for_barcode_scan, wait_for_picked_date,
+    BarcodeScanEvent, is_android, open_numeric_date_picker, run_on_tokio, start_expiry_date_scan,
+    start_live_barcode_scan, start_quick_scan, wait_for_barcode_scan, wait_for_picked_date,
 };
 use crate::storage::CachedProduct;
 use crate::ui::app::{ActiveTab, use_app_state};
@@ -32,6 +33,7 @@ pub fn AddView() -> Element {
     let mut notes = use_signal(String::new);
     let mut source = use_signal(|| ItemSource::Manual);
 
+    let mut date_locked_by_scan = use_signal(|| false);
     let mut scan_status = use_signal(|| Option::<String>::None);
     let mut scanning = use_signal(|| false);
     let mut looking_up = use_signal(|| false);
@@ -44,13 +46,15 @@ pub fn AddView() -> Element {
         barcode_field.set(p.barcode.clone());
         category.set(p.category);
         zone.set(p.category.default_zone());
-        qty.set(crate::input::barcode::format_qty(p.default_quantity));
+        qty.set(format_qty(p.default_quantity));
         unit.set(p.unit.clone());
-        expires_str.set(
-            (today + Duration::days(p.default_shelf_days))
-                .format("%Y-%m-%d")
-                .to_string(),
-        );
+        if !*date_locked_by_scan.read() {
+            expires_str.set(
+                (today + Duration::days(p.default_shelf_days))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            );
+        }
         source.set(ItemSource::Barcode);
     };
 
@@ -62,7 +66,7 @@ pub fn AddView() -> Element {
         }
         let valid = validate_check_digit(&clean);
 
-        // 1. Check fast offline SQLite cache first.
+        // 1. Fast offline SQLite cache
         let cached = {
             let db_arc = state.db.read().clone();
             let db = db_arc.lock().unwrap();
@@ -71,13 +75,13 @@ pub fn AddView() -> Element {
         if let Some(p) = cached {
             apply_product(&p);
             scan_status.set(Some(format!(
-                "Found locally: {} ({}) — review expiry date and save.",
+                "Found locally: {} ({}) — review details and save.",
                 p.name, p.source
             )));
             return;
         }
 
-        // 2. Fall back to Open Food Facts online API.
+        // 2. Online multi-source lookup (OFF -> UPCitemdb -> EAN-Search -> Barcode Lookup)
         looking_up.set(true);
         let check_note = if valid { "valid checksum" } else { "custom code" };
         scan_status.set(Some(format!(
@@ -90,29 +94,37 @@ pub fn AddView() -> Element {
         };
         let clean_for_lookup = clean.clone();
         spawn(async move {
-            match run_on_tokio(async move { crate::input::barcode::lookup_barcode_with_keys(&clean_for_lookup, &api_keys).await }).await {
-                    Ok(Some(prod)) => {
-                        {
-                            let db = db_arc.lock().unwrap();
-                            let _ = db.upsert_barcode_product(&prod);
-                        }
-                        name.set(prod.name.clone());
-                        brand.set(prod.brand.clone().unwrap_or_default());
-                        barcode_field.set(prod.barcode.clone());
-                        category.set(prod.category);
-                        zone.set(prod.category.default_zone());
-                        unit.set(prod.unit.clone());
+            match run_on_tokio(async move {
+                lookup_barcode_with_keys(&clean_for_lookup, &api_keys).await
+            })
+            .await
+            {
+                Ok(Some(prod)) => {
+                    {
+                        let db = db_arc.lock().unwrap();
+                        let _ = db.upsert_barcode_product(&prod);
+                    }
+                    name.set(prod.name.clone());
+                    brand.set(prod.brand.clone().unwrap_or_default());
+                    barcode_field.set(prod.barcode.clone());
+                    category.set(prod.category);
+                    zone.set(prod.category.default_zone());
+                    qty.set(format_qty(prod.default_quantity));
+                    unit.set(prod.unit.clone());
+                    // Never overwrite a real expiration date the user already scanned!
+                    if !*date_locked_by_scan.read() {
                         expires_str.set(
                             (today + Duration::days(prod.default_shelf_days))
                                 .format("%Y-%m-%d")
                                 .to_string(),
                         );
-                        source.set(ItemSource::Barcode);
-                        scan_status.set(Some(format!(
-                            "Found on Open Food Facts: {} (cached offline).",
-                            prod.name
-                        )));
                     }
+                    source.set(ItemSource::Barcode);
+                    scan_status.set(Some(format!(
+                        "Found ({}): {} (cached offline).",
+                        prod.source, prod.name
+                    )));
+                }
                 Ok(None) => {
                     barcode_field.set(clean.clone());
                     source.set(ItemSource::Barcode);
@@ -132,6 +144,44 @@ pub fn AddView() -> Element {
             }
             looking_up.set(false);
         });
+    });
+
+    let launch_quick_scan: Callback<()> = use_callback(move |()| {
+        if *scanning.read() {
+            return;
+        }
+        date_locked_by_scan.set(false);
+        mode.set(AddMode::Barcode);
+        source.set(ItemSource::Barcode);
+        if start_quick_scan() {
+            scanning.set(true);
+            scan_status.set(Some(
+                "Quick Scan open — barcode first, then expiry date...".to_string(),
+            ));
+            // Waiter 1: barcode arrives mid-session -> immediately look up product in background!
+            spawn(async move {
+                match wait_for_barcode_scan().await {
+                    BarcodeScanEvent::Found(code) => {
+                        barcode_field.set(code.clone());
+                        source.set(ItemSource::Barcode);
+                        run_barcode_lookup.call(code);
+                    }
+                    BarcodeScanEvent::Cancelled => {}
+                }
+            });
+            // Waiter 2: expiry date OCR finishes session and closes camera
+            spawn(async move {
+                if let Some(picked) = wait_for_picked_date().await {
+                    date_locked_by_scan.set(true);
+                    expires_str.set(picked);
+                }
+                scanning.set(false);
+            });
+        } else {
+            scan_status.set(Some(
+                "Quick Scan is available on Android.".to_string(),
+            ));
+        }
     });
 
     let open_camera_scanner = move |_| {
@@ -169,13 +219,87 @@ pub fn AddView() -> Element {
         if open_numeric_date_picker(&current) {
             spawn(async move {
                 if let Some(picked) = wait_for_picked_date().await {
+                    date_locked_by_scan.set(true);
                     expires_str.set(picked);
                 }
             });
         }
     };
 
+    let mut save_item = move |scan_next: bool| {
+        let clean_name = name.read().trim().to_string();
+        if clean_name.is_empty() {
+            state.notify("Please enter a product name first");
+            return;
+        }
+        let cat = *category.read();
+        let zn = *zone.read();
+        let q = parse_manual_quantity(&qty.read()).unwrap_or(1.0).max(0.1);
+        let u = {
+            let raw = unit.read().trim().to_string();
+            if raw.is_empty() { "pcs".to_string() } else { raw }
+        };
+        let exp = NaiveDate::parse_from_str(expires_str.read().trim(), "%Y-%m-%d")
+            .unwrap_or(today + Duration::days(cat.default_shelf_life_days()));
+        let src = *source.read();
+        let bc = barcode_field.read().trim().to_string();
+        let br = brand.read().trim().to_string();
+
+        let mut item = FridgeItem::new(clean_name.clone(), cat, zn, q, u.clone(), today, exp, src);
+        item.brand = if br.is_empty() { None } else { Some(br.clone()) };
+        item.barcode = if bc.is_empty() { None } else { Some(bc.clone()) };
+        item.notes = notes.read().trim().to_string();
+
+        if !bc.is_empty() {
+            let shelf_days = (exp - today).num_days().max(1);
+            let cached = CachedProduct {
+                barcode: bc,
+                name: clean_name,
+                brand: if br.is_empty() { None } else { Some(br) },
+                category: cat,
+                default_quantity: q,
+                unit: u,
+                default_shelf_days: shelf_days,
+                source: "user_saved".to_string(),
+            };
+            let db_arc = state.db.read().clone();
+            let db = db_arc.lock().unwrap();
+            let _ = db.upsert_barcode_product(&cached);
+        }
+
+        state.add_item(item);
+        name.set(String::new());
+        brand.set(String::new());
+        barcode_field.set(String::new());
+        qty.set("1".to_string());
+        notes.set(String::new());
+        date_locked_by_scan.set(false);
+        scan_status.set(None);
+
+        if scan_next {
+            launch_quick_scan.call(());
+        } else {
+            state.tab.set(ActiveTab::Fridge);
+        }
+    };
+
     rsx! {
+        if is_android() {
+            div { class: "card",
+                div { class: "section-header",
+                    div {
+                        div { class: "section-title", "Quick Scan" }
+                        div { class: "muted", "One camera session: barcode first, then expiry date." }
+                    }
+                    button {
+                        class: "btn btn-primary",
+                        onclick: move |_| launch_quick_scan.call(()),
+                        if *scanning.read() { "Scanning..." } else { "Quick Scan" }
+                    }
+                }
+            }
+        }
+
         div { class: "seg-tabs",
             button {
                 class: if current_mode == AddMode::Manual { "seg-tab seg-tab-active" } else { "seg-tab" },
@@ -211,8 +335,9 @@ pub fn AddView() -> Element {
                                     barcode_field.set(String::new());
                                     category.set(preset.category);
                                     zone.set(preset.zone);
-                                    qty.set(format!("{}", preset.default_qty));
+                                    qty.set(format_qty(preset.default_qty));
                                     unit.set(preset.unit.to_string());
+                                    date_locked_by_scan.set(false);
                                     expires_str.set(
                                         (today + Duration::days(preset.shelf_days))
                                             .format("%Y-%m-%d")
@@ -229,12 +354,12 @@ pub fn AddView() -> Element {
             AddMode::Barcode => rsx! {
                 div { class: "card",
                     div { class: "section-title", "Live Barcode Scanner" }
-                    div { class: "muted", "Scans EAN-13, UPC-A, and EAN-8 live with your camera using Crisper's pure-Rust decoder. Checks local SQLite cache first, then Open Food Facts." }
+                    div { class: "muted", "Scans EAN-13, UPC-A, and EAN-8 live in pure Rust. Checks local SQLite cache first, then online databases." }
                     div { class: "item-actions",
                         button {
                             class: "btn btn-primary",
                             onclick: open_camera_scanner,
-                            if *scanning.read() { "Scanning..." } else { "Open Camera Scanner" }
+                            if *scanning.read() { "Scanning..." } else { "Scan Barcode Only" }
                         }
                     }
                     div { class: "form-row",
@@ -265,7 +390,7 @@ pub fn AddView() -> Element {
             },
         }
 
-        // Main Item Form (shared across Manual & Barcode)
+        // Main Item Form
         div { class: "card",
             div { class: "section-title", "Product Details" }
             div { class: "form-row",
@@ -340,9 +465,10 @@ pub fn AddView() -> Element {
                         button {
                             class: "btn btn-primary",
                             onclick: move |_| {
-                                if crate::platform::start_expiry_date_scan() {
+                                if start_expiry_date_scan() {
                                     spawn(async move {
                                         if let Some(picked) = wait_for_picked_date().await {
+                                            date_locked_by_scan.set(true);
                                             expires_str.set(picked);
                                         }
                                     });
@@ -361,6 +487,7 @@ pub fn AddView() -> Element {
                         button {
                             class: "pill",
                             onclick: move |_| {
+                                date_locked_by_scan.set(true);
                                 expires_str.set((today + Duration::days(d)).format("%Y-%m-%d").to_string());
                             },
                             "{lbl}"
@@ -420,56 +547,15 @@ pub fn AddView() -> Element {
             div { class: "item-actions",
                 button {
                     class: "btn btn-primary",
-                    onclick: move |_| {
-                        let clean_name = name.read().trim().to_string();
-                        if clean_name.is_empty() {
-                            state.notify("Please enter a product name first");
-                            return;
-                        }
-                        let cat = *category.read();
-                        let zn = *zone.read();
-                        let q = crate::input::barcode::parse_manual_quantity(&qty.read()).unwrap_or(1.0).max(0.1);
-                        let u = {
-                            let raw = unit.read().trim().to_string();
-                            if raw.is_empty() { "pcs".to_string() } else { raw }
-                        };
-                        let exp = NaiveDate::parse_from_str(expires_str.read().trim(), "%Y-%m-%d")
-                            .unwrap_or(today + Duration::days(cat.default_shelf_life_days()));
-                        let src = *source.read();
-                        let bc = barcode_field.read().trim().to_string();
-                        let br = brand.read().trim().to_string();
-
-                        let mut item = FridgeItem::new(clean_name.clone(), cat, zn, q, u.clone(), today, exp, src);
-                        item.brand = if br.is_empty() { None } else { Some(br.clone()) };
-                        item.barcode = if bc.is_empty() { None } else { Some(bc.clone()) };
-                        item.notes = notes.read().trim().to_string();
-
-                        if !bc.is_empty() {
-                            let shelf_days = (exp - today).num_days().max(1);
-                            let cached = CachedProduct {
-                                barcode: bc,
-                                name: clean_name,
-                                brand: if br.is_empty() { None } else { Some(br) },
-                                category: cat,
-                                default_quantity: q,
-                                unit: u,
-                                default_shelf_days: shelf_days,
-                                source: "user_saved".to_string(),
-                            };
-                            let db_arc = state.db.read().clone();
-                            let db = db_arc.lock().unwrap();
-                            let _ = db.upsert_barcode_product(&cached);
-                        }
-
-                        state.add_item(item);
-                        name.set(String::new());
-                        brand.set(String::new());
-                        barcode_field.set(String::new());
-                        qty.set("1".to_string());
-                        notes.set(String::new());
-                        state.tab.set(ActiveTab::Fridge);
-                    },
+                    onclick: move |_| save_item(false),
                     "Save to Fridge"
+                }
+                if is_android() {
+                    button {
+                        class: "btn",
+                        onclick: move |_| save_item(true),
+                        "Save & Scan Next"
+                    }
                 }
             }
         }
