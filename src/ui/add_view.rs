@@ -317,20 +317,39 @@ pub fn AddView() -> Element {
 
             div { class: "field-col",
                 label { class: "field-label", "Expires (YYYY-MM-DD)" }
-                if is_android() {
-                    button {
-                        class: "input",
-                        style: "text-align: left; font-weight: 600;",
-                        onclick: open_expiry_keypad,
-                        "{expires_str}"
+                div { class: "form-row",
+                    div { class: "field-col",
+                        if is_android() {
+                            button {
+                                class: "input",
+                                style: "text-align: left; font-weight: 600;",
+                                onclick: open_expiry_keypad,
+                                "{expires_str}"
+                            }
+                        } else {
+                            input {
+                                class: "input",
+                                r#type: "tel",
+                                inputmode: "numeric",
+                                value: "{expires_str}",
+                                oninput: move |e| expires_str.set(e.value()),
+                            }
+                        }
                     }
-                } else {
-                    input {
-                        class: "input",
-                        r#type: "tel",
-                        inputmode: "numeric",
-                        value: "{expires_str}",
-                        oninput: move |e| expires_str.set(e.value()),
+                    if is_android() {
+                        button {
+                            class: "btn btn-primary",
+                            onclick: move |_| {
+                                if crate::platform::start_expiry_date_scan() {
+                                    spawn(async move {
+                                        if let Some(picked) = wait_for_picked_date().await {
+                                            expires_str.set(picked);
+                                        }
+                                    });
+                                }
+                            },
+                            "Scan Date"
+                        }
                     }
                 }
             }

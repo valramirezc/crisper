@@ -178,6 +178,19 @@ pub fn open_numeric_date_picker(initial_iso: &str) -> bool {
     }
 }
 
+/// Launches the native live camera expiration date scanner (ML Kit OCR -> Rust parser).
+pub fn start_expiry_date_scan() -> bool {
+    date_slot().reset();
+    #[cfg(target_os = "android")]
+    {
+        return android_jni::start_expiry_date_scan().is_ok();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
 /// Awaits the result of the active numeric date picker (`None` if cancelled).
 pub fn wait_for_picked_date() -> impl Future<Output = Option<String>> + Send + 'static {
     SlotFuture(date_slot())
@@ -269,6 +282,11 @@ mod android_jni {
                         sig: "()V".into(),
                         fn_ptr: native_on_date_picker_cancelled as *const () as *mut c_void,
                     },
+                    NativeMethod {
+                        name: "parseExpiryDate".into(),
+                        sig: "(Ljava/lang/String;)Ljava/lang/String;".into(),
+                        fn_ptr: native_parse_expiry_date as *const () as *mut c_void,
+                    },
                 ];
                 env.register_native_methods(class, &methods)
                     .map_err(|e| format!("register_native_methods: {e}"))
@@ -323,6 +341,14 @@ mod android_jni {
     pub fn start_barcode_scan() -> Result<(), String> {
         with_activity(|env, activity| {
             env.call_method(activity, "startBarcodeScan", "()V", &[])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn start_expiry_date_scan() -> Result<(), String> {
+        with_activity(|env, activity| {
+            env.call_method(activity, "startExpiryDateScan", "()V", &[])
                 .map_err(|e| e.to_string())?;
             Ok(())
         })
@@ -424,6 +450,25 @@ mod android_jni {
             date_slot().send(Some(s));
         } else {
             date_slot().send(None);
+        }
+    }
+
+    extern "system" fn native_parse_expiry_date<'local>(
+        mut env: JNIEnv<'local>,
+        _this: JObject<'local>,
+        raw_text: JString<'local>,
+    ) -> jstring {
+        let Ok(java_str) = env.get_string(&raw_text) else {
+            return std::ptr::null_mut();
+        };
+        let text: String = java_str.into();
+        let today = chrono::Local::now().date_naive();
+        match crate::input::parse_expiry_date(&text, today) {
+            Some(date) => env
+                .new_string(date.format("%Y-%m-%d").to_string())
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut()),
+            None => std::ptr::null_mut(),
         }
     }
 

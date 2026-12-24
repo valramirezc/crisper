@@ -41,6 +41,10 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.time.LocalDate
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,17 +56,26 @@ class MainActivity : NativeActivity() {
     private external fun onBarcodeCancelled()
     private external fun onDatePicked(dateIso: String)
     private external fun onDatePickerCancelled()
+    private external fun parseExpiryDate(rawText: String): String?
 
+    private enum class ScanMode { BARCODE, EXPIRY_DATE }
+
+    private var activeScanMode: ScanMode = ScanMode.BARCODE
+    private var pendingScanMode: ScanMode = ScanMode.BARCODE
     private var scannerDialog: Dialog? = null
+    private var hintLabel: TextView? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
+    private var textRecognizer: TextRecognizer? = null
 
     private val scanFinished = AtomicBoolean(false)
     private val decodeInFlight = AtomicBoolean(false)
     private var lastDecodeMs: Long = 0L
+    private var lastOcrCandidate: String? = null
+    private var lastOcrStreak: Int = 0
 
     companion object {
         private const val TAG = "Crisper"
@@ -149,7 +162,7 @@ class MainActivity : NativeActivity() {
         return if (id > 0) resources.getDimensionPixelSize(id) else 0
     }
 
-    // --- Auto-advancing numeric-only date input (just type DDMMYYYY straight through) ---
+    // --- Auto-advancing numeric-only date input (DDMMYYYY) ---
 
     fun openNumericDatePicker(initialIso: String) {
         runOnUiThread {
@@ -197,7 +210,6 @@ class MainActivity : NativeActivity() {
                 val monthInput = makeNumBox(String.format(Locale.US, "%02d", parsed.monthValue), 2, "MM", 1f)
                 val yearInput = makeNumBox(String.format(Locale.US, "%04d", parsed.year), 4, "YYYY", 1.5f)
 
-                // Read-only auto-advance (never mutates text or selection -> zero crash risk)
                 fun bindAutoAdvance(current: EditText, maxLen: Int, next: EditText) {
                     current.addTextChangedListener(object : TextWatcher {
                         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -306,21 +318,37 @@ class MainActivity : NativeActivity() {
         }
     }
 
-    // --- Live Camera2 barcode scanner feeding Crisper's pure-Rust decoder ---
+    // --- Shared Camera2 scanner (Barcode OR Expiration Date OCR) ---
 
     fun startBarcodeScan() {
+        requestCameraAndScan(ScanMode.BARCODE)
+    }
+
+    fun startExpiryDateScan() {
+        requestCameraAndScan(ScanMode.EXPIRY_DATE)
+    }
+
+    private fun requestCameraAndScan(mode: ScanMode) {
         runOnUiThread {
-            safeCall("startBarcodeScan") {
+            safeCall("requestCameraAndScan") {
                 if (isFinishing || isDestroyed) {
-                    onBarcodeCancelled()
+                    notifyCancel(mode)
                     return@safeCall
                 }
+                pendingScanMode = mode
                 if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
                 } else {
-                    showScannerDialog()
+                    showScannerDialog(mode)
                 }
             }
+        }
+    }
+
+    private fun notifyCancel(mode: ScanMode) {
+        when (mode) {
+            ScanMode.BARCODE -> safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
+            ScanMode.EXPIRY_DATE -> safeCall("onDatePickerCancelled") { onDatePickerCancelled() }
         }
     }
 
@@ -331,20 +359,28 @@ class MainActivity : NativeActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_CAMERA) {
+            val mode = pendingScanMode
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 window.decorView.post {
-                    safeCall("showScannerDialogAfterPermission") { showScannerDialog() }
+                    safeCall("showScannerDialogAfterPermission") { showScannerDialog(mode) }
                 }
             } else {
-                safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
+                notifyCancel(mode)
             }
         }
     }
 
-    private fun showScannerDialog() {
+    private fun showScannerDialog(mode: ScanMode) {
         closeScanner(notifyCancel = false)
+        activeScanMode = mode
         scanFinished.set(false)
         decodeInFlight.set(false)
+        lastOcrCandidate = null
+        lastOcrStreak = 0
+
+        if (mode == ScanMode.EXPIRY_DATE) {
+            textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        }
 
         val density = resources.displayMetrics.density
         val topPad = (getTopInsetDp() * density).toInt() + (16 * density).toInt()
@@ -370,18 +406,23 @@ class MainActivity : NativeActivity() {
                 cornerRadius = 16 * density
             }
         }
-        val guideW = (resources.displayMetrics.widthPixels * 0.80f).toInt()
-        val guideH = (160 * density).toInt()
+        val guideW = (resources.displayMetrics.widthPixels * if (mode == ScanMode.EXPIRY_DATE) 0.86f else 0.80f).toInt()
+        val guideH = ((if (mode == ScanMode.EXPIRY_DATE) 96 else 160) * density).toInt()
         root.addView(guide, FrameLayout.LayoutParams(guideW, guideH, Gravity.CENTER))
 
         val hint = TextView(this).apply {
-            text = "Hold barcode steady inside the green frame"
+            text = if (mode == ScanMode.EXPIRY_DATE) {
+                "Point at the printed expiration date"
+            } else {
+                "Hold barcode steady inside the green frame"
+            }
             setTextColor(Color.WHITE)
             textSize = 15f
             gravity = Gravity.CENTER
             setPadding(32, topPad, 32, 24)
             setShadowLayer(6f, 0f, 2f, Color.BLACK)
         }
+        hintLabel = hint
         root.addView(
             hint,
             FrameLayout.LayoutParams(
@@ -412,7 +453,7 @@ class MainActivity : NativeActivity() {
             setOnDismissListener {
                 releaseCamera()
                 if (scanFinished.compareAndSet(false, true)) {
-                    safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
+                    notifyCancel(activeScanMode)
                 }
             }
         }
@@ -420,7 +461,7 @@ class MainActivity : NativeActivity() {
 
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                openCamera(textureView, root)
+                openCamera(textureView, root, mode)
             }
             override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
@@ -436,12 +477,29 @@ class MainActivity : NativeActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         )
         if (textureView.isAvailable) {
-            openCamera(textureView, root)
+            openCamera(textureView, root, mode)
         }
     }
 
+    private fun sensorRotationDegrees(chars: CameraCharacteristics): Int {
+        val sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val rotConst = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+        val displayDeg = when (rotConst) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        return (sensor - displayDeg + 360) % 360
+    }
+
     @SuppressLint("MissingPermission")
-    private fun openCamera(textureView: TextureView, feedbackView: View) {
+    private fun openCamera(textureView: TextureView, feedbackView: View, mode: ScanMode) {
         if (cameraDevice != null || scanFinished.get()) return
         try {
             val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -454,10 +512,11 @@ class MainActivity : NativeActivity() {
             }
 
             val chars = manager.getCameraCharacteristics(cameraId)
+            val rotationDeg = sensorRotationDegrees(chars)
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
             val chosen = chooseScanSize(sizes)
-            Log.i(TAG, "Opening camera $cameraId at ${chosen.width}x${chosen.height}")
+            Log.i(TAG, "Opening camera ($mode) $cameraId at ${chosen.width}x${chosen.height} rot=$rotationDeg")
 
             val thread = HandlerThread("crisper-camera").also { it.start() }
             cameraThread = thread
@@ -474,41 +533,93 @@ class MainActivity : NativeActivity() {
                     null
                 } ?: return@setOnImageAvailableListener
 
-                try {
-                    val now = System.currentTimeMillis()
-                    if (scanFinished.get() || !decodeInFlight.compareAndSet(false, true)) {
-                        return@setOnImageAvailableListener
-                    }
-                    if (now - lastDecodeMs < 90L) {
-                        decodeInFlight.set(false)
-                        return@setOnImageAvailableListener
-                    }
-                    lastDecodeMs = now
+                val now = System.currentTimeMillis()
+                val minInterval = if (mode == ScanMode.EXPIRY_DATE) 180L else 90L
+                if (scanFinished.get() || now - lastDecodeMs < minInterval || !decodeInFlight.compareAndSet(false, true)) {
+                    try { img.close() } catch (_: Throwable) {}
+                    return@setOnImageAvailableListener
+                }
+                lastDecodeMs = now
 
-                    val yBytes = extractYPlane(img.planes[0], img.width, img.height)
-                    val code = try {
-                        decodeLumaFrame(yBytes, img.width, img.height)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "decodeLumaFrame failed", t)
-                        null
-                    } finally {
-                        decodeInFlight.set(false)
-                    }
-
-                    if (!code.isNullOrEmpty() && scanFinished.compareAndSet(false, true)) {
-                        Log.i(TAG, "Decoded barcode: $code")
-                        runOnUiThread {
-                            safeCall("onBarcodeResult") {
-                                feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                                onBarcodeResult(code)
-                            }
-                            closeScanner(notifyCancel = false)
+                if (mode == ScanMode.BARCODE) {
+                    try {
+                        val yBytes = extractYPlane(img.planes[0], img.width, img.height)
+                        val code = try {
+                            decodeLumaFrame(yBytes, img.width, img.height)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "decodeLumaFrame failed", t)
+                            null
                         }
+                        if (!code.isNullOrEmpty() && scanFinished.compareAndSet(false, true)) {
+                            Log.i(TAG, "Decoded barcode: $code")
+                            runOnUiThread {
+                                safeCall("onBarcodeResult") {
+                                    feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                    onBarcodeResult(code)
+                                }
+                                closeScanner(notifyCancel = false)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "barcode frame failed", t)
+                    } finally {
+                        try { img.close() } catch (_: Throwable) {}
+                        decodeInFlight.set(false)
                     }
-                } catch (t: Throwable) {
-                    Log.e(TAG, "frame processing failed", t)
-                } finally {
-                    img.close()
+                } else {
+                    val recognizer = textRecognizer
+                    if (recognizer == null) {
+                        try { img.close() } catch (_: Throwable) {}
+                        decodeInFlight.set(false)
+                        return@setOnImageAvailableListener
+                    }
+                    try {
+                        val inputImage = InputImage.fromMediaImage(img, rotationDeg)
+                        recognizer.process(inputImage)
+                            .addOnSuccessListener { visionText ->
+                                if (scanFinished.get()) return@addOnSuccessListener
+                                val raw = visionText.text
+                                if (raw.isBlank()) return@addOnSuccessListener
+                                val parsed = try {
+                                    parseExpiryDate(raw)
+                                } catch (t: Throwable) {
+                                    Log.e(TAG, "parseExpiryDate failed", t)
+                                    null
+                                }
+                                if (!parsed.isNullOrEmpty()) {
+                                    if (parsed == lastOcrCandidate) {
+                                        lastOcrStreak += 1
+                                    } else {
+                                        lastOcrCandidate = parsed
+                                        lastOcrStreak = 1
+                                    }
+                                    runOnUiThread {
+                                        hintLabel?.text = "Detected $parsed — hold steady..."
+                                    }
+                                    if (lastOcrStreak >= 2 && scanFinished.compareAndSet(false, true)) {
+                                        Log.i(TAG, "Scanned expiry date: $parsed")
+                                        runOnUiThread {
+                                            safeCall("onDatePickedFromOcr") {
+                                                feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                                onDatePicked(parsed)
+                                            }
+                                            closeScanner(notifyCancel = false)
+                                        }
+                                    }
+                                }
+                            }
+                            .addOnFailureListener { e ->
+                                Log.e(TAG, "ML Kit OCR failed", e)
+                            }
+                            .addOnCompleteListener {
+                                try { img.close() } catch (_: Throwable) {}
+                                decodeInFlight.set(false)
+                            }
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "OCR frame setup failed", t)
+                        try { img.close() } catch (_: Throwable) {}
+                        decodeInFlight.set(false)
+                    }
                 }
             }, handler)
 
@@ -617,9 +728,11 @@ class MainActivity : NativeActivity() {
     }
 
     private fun closeScanner(notifyCancel: Boolean) {
+        val mode = activeScanMode
         releaseCamera()
         val d = scannerDialog
         scannerDialog = null
+        hintLabel = null
         if (!notifyCancel) {
             scanFinished.set(true)
         }
@@ -627,7 +740,7 @@ class MainActivity : NativeActivity() {
             safeCall("dismissScanner") { d.dismiss() }
         }
         if (notifyCancel && scanFinished.compareAndSet(false, true)) {
-            safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
+            notifyCancel(mode)
         }
     }
 
@@ -638,6 +751,8 @@ class MainActivity : NativeActivity() {
         cameraDevice = null
         safeCall("closeImageReader") { imageReader?.close() }
         imageReader = null
+        safeCall("closeTextRecognizer") { textRecognizer?.close() }
+        textRecognizer = null
         safeCall("quitCameraThread") { cameraThread?.quitSafely() }
         cameraThread = null
         cameraHandler = null
