@@ -5,6 +5,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
+/// Raw result from the offline ML Kit produce/package identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifyRaw {
+    pub labels_csv: String,
+    pub ocr_text: String,
+}
+
 /// Outcome delivered when the native barcode camera finishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BarcodeScanEvent {
@@ -73,6 +80,11 @@ impl<T: 'static> Future for SlotFuture<T> {
 
 fn barcode_slot() -> &'static SharedSlot<BarcodeScanEvent> {
     static SLOT: OnceLock<SharedSlot<BarcodeScanEvent>> = OnceLock::new();
+    SLOT.get_or_init(SharedSlot::new)
+}
+
+fn identify_slot() -> &'static SharedSlot<Option<IdentifyRaw>> {
+    static SLOT: OnceLock<SharedSlot<Option<IdentifyRaw>>> = OnceLock::new();
     SLOT.get_or_init(SharedSlot::new)
 }
 
@@ -178,6 +190,24 @@ pub fn open_numeric_date_picker(initial_iso: &str) -> bool {
     }
 }
 
+/// Launches single-shot offline produce / 404 package identification (ML Kit labels + OCR).
+pub fn start_identify_scan() -> bool {
+    identify_slot().reset();
+    #[cfg(target_os = "android")]
+    {
+        return android_jni::start_identify_scan().is_ok();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// Awaits the result of `start_identify_scan()` (`None` if cancelled).
+pub fn wait_for_identify_scan() -> impl Future<Output = Option<IdentifyRaw>> + Send + 'static {
+    SlotFuture(identify_slot())
+}
+
 /// Launches the unified Quick Scan session (barcode -> background lookup -> expiry date OCR).
 pub fn start_quick_scan() -> bool {
     barcode_slot().reset();
@@ -249,7 +279,7 @@ pub fn platform_label() -> &'static str {
 
 #[cfg(target_os = "android")]
 mod android_jni {
-    use super::{BarcodeScanEvent, barcode_slot, date_slot};
+    use super::{BarcodeScanEvent, IdentifyRaw, barcode_slot, date_slot, identify_slot};
     use crate::input::decode_barcode_from_image;
     use image::{DynamicImage, GrayImage};
     use jni::JNIEnv;
@@ -300,6 +330,16 @@ mod android_jni {
                         name: "parseExpiryDate".into(),
                         sig: "(Ljava/lang/String;)Ljava/lang/String;".into(),
                         fn_ptr: native_parse_expiry_date as *const () as *mut c_void,
+                    },
+                    NativeMethod {
+                        name: "onIdentifyResult".into(),
+                        sig: "(Ljava/lang/String;Ljava/lang/String;)V".into(),
+                        fn_ptr: native_on_identify_result as *const () as *mut c_void,
+                    },
+                    NativeMethod {
+                        name: "onIdentifyCancelled".into(),
+                        sig: "()V".into(),
+                        fn_ptr: native_on_identify_cancelled as *const () as *mut c_void,
                     },
                 ];
                 env.register_native_methods(class, &methods)
@@ -355,6 +395,14 @@ mod android_jni {
     pub fn start_barcode_scan() -> Result<(), String> {
         with_activity(|env, activity| {
             env.call_method(activity, "startBarcodeScan", "()V", &[])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn start_identify_scan() -> Result<(), String> {
+        with_activity(|env, activity| {
+            env.call_method(activity, "startIdentifyScan", "()V", &[])
                 .map_err(|e| e.to_string())?;
             Ok(())
         })
@@ -492,6 +540,33 @@ mod android_jni {
                 .unwrap_or(std::ptr::null_mut()),
             None => std::ptr::null_mut(),
         }
+    }
+
+    extern "system" fn native_on_identify_result<'local>(
+        mut env: JNIEnv<'local>,
+        _this: JObject<'local>,
+        labels_csv: JString<'local>,
+        ocr_text: JString<'local>,
+    ) {
+        let labels = env
+            .get_string(&labels_csv)
+            .map(|s| -> String { s.into() })
+            .unwrap_or_default();
+        let ocr = env
+            .get_string(&ocr_text)
+            .map(|s| -> String { s.into() })
+            .unwrap_or_default();
+        identify_slot().send(Some(IdentifyRaw {
+            labels_csv: labels,
+            ocr_text: ocr,
+        }));
+    }
+
+    extern "system" fn native_on_identify_cancelled<'local>(
+        _env: JNIEnv<'local>,
+        _this: JObject<'local>,
+    ) {
+        identify_slot().send(None);
     }
 
     extern "system" fn native_on_date_picker_cancelled<'local>(

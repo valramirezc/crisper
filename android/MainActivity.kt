@@ -42,12 +42,16 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.label.ImageLabeler
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.time.LocalDate
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : NativeActivity() {
 
@@ -57,8 +61,10 @@ class MainActivity : NativeActivity() {
     private external fun onDatePicked(dateIso: String)
     private external fun onDatePickerCancelled()
     private external fun parseExpiryDate(rawText: String): String?
+    private external fun onIdentifyResult(labelsCsv: String, ocrText: String)
+    private external fun onIdentifyCancelled()
 
-    private enum class ScanMode { BARCODE, EXPIRY_DATE, QUICK_SCAN }
+    private enum class ScanMode { BARCODE, EXPIRY_DATE, QUICK_SCAN, IDENTIFY }
 
     @Volatile
     private var activeScanMode: ScanMode = ScanMode.BARCODE
@@ -66,6 +72,7 @@ class MainActivity : NativeActivity() {
     private var isQuickScanSession: Boolean = false
     private var pendingScanMode: ScanMode = ScanMode.BARCODE
     private val quickBarcodePhaseDone = AtomicBoolean(false)
+    private val captureIdentifyRequested = AtomicBoolean(false)
 
     private var scannerDialog: Dialog? = null
     private var hintLabel: TextView? = null
@@ -77,6 +84,7 @@ class MainActivity : NativeActivity() {
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var textRecognizer: TextRecognizer? = null
+    private var imageLabeler: ImageLabeler? = null
 
     private val scanFinished = AtomicBoolean(false)
     private val decodeInFlight = AtomicBoolean(false)
@@ -325,19 +333,12 @@ class MainActivity : NativeActivity() {
         }
     }
 
-    // --- Shared Camera2 scanner (Barcode, Expiry Date OCR, or Quick Scan combo) ---
+    // --- Shared Camera2 scanner (Barcode, Expiry Date OCR, Quick Scan, Identify) ---
 
-    fun startBarcodeScan() {
-        requestCameraAndScan(ScanMode.BARCODE)
-    }
-
-    fun startExpiryDateScan() {
-        requestCameraAndScan(ScanMode.EXPIRY_DATE)
-    }
-
-    fun startQuickScan() {
-        requestCameraAndScan(ScanMode.QUICK_SCAN)
-    }
+    fun startBarcodeScan() = requestCameraAndScan(ScanMode.BARCODE)
+    fun startExpiryDateScan() = requestCameraAndScan(ScanMode.EXPIRY_DATE)
+    fun startQuickScan() = requestCameraAndScan(ScanMode.QUICK_SCAN)
+    fun startIdentifyScan() = requestCameraAndScan(ScanMode.IDENTIFY)
 
     private fun requestCameraAndScan(mode: ScanMode) {
         runOnUiThread {
@@ -360,6 +361,7 @@ class MainActivity : NativeActivity() {
         when (initialMode) {
             ScanMode.BARCODE -> safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
             ScanMode.EXPIRY_DATE -> safeCall("onDatePickerCancelled") { onDatePickerCancelled() }
+            ScanMode.IDENTIFY -> safeCall("onIdentifyCancelled") { onIdentifyCancelled() }
             ScanMode.QUICK_SCAN -> {
                 if (!quickBarcodeDone) {
                     safeCall("onBarcodeCancelled") { onBarcodeCancelled() }
@@ -391,10 +393,15 @@ class MainActivity : NativeActivity() {
         closeScanner(notifyCancel = false)
 
         val quick = requestedMode == ScanMode.QUICK_SCAN
-        val startPhase = if (requestedMode == ScanMode.EXPIRY_DATE) ScanMode.EXPIRY_DATE else ScanMode.BARCODE
+        val startPhase = when (requestedMode) {
+            ScanMode.EXPIRY_DATE -> ScanMode.EXPIRY_DATE
+            ScanMode.IDENTIFY -> ScanMode.IDENTIFY
+            else -> ScanMode.BARCODE
+        }
 
         isQuickScanSession = quick
         quickBarcodePhaseDone.set(false)
+        captureIdentifyRequested.set(false)
         activeScanMode = startPhase
         scanFinished.set(false)
         decodeInFlight.set(false)
@@ -402,9 +409,14 @@ class MainActivity : NativeActivity() {
         lastOcrStreak = 0
         lastDecodeMs = 0L
 
-        // Pre-warm ML Kit recognizer during QUICK_SCAN so Phase 2 starts with zero lag
-        if (startPhase == ScanMode.EXPIRY_DATE || quick) {
+        if (startPhase == ScanMode.EXPIRY_DATE || quick || startPhase == ScanMode.IDENTIFY) {
             textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        }
+        if (startPhase == ScanMode.IDENTIFY) {
+            val opts = ImageLabelerOptions.Builder()
+                .setConfidenceThreshold(0.45f)
+                .build()
+            imageLabeler = ImageLabeling.getClient(opts)
         }
 
         val density = resources.displayMetrics.density
@@ -431,8 +443,11 @@ class MainActivity : NativeActivity() {
                 cornerRadius = 16 * density
             }
         }
-        val guideW = (resources.displayMetrics.widthPixels * if (startPhase == ScanMode.EXPIRY_DATE) 0.86f else 0.80f).toInt()
-        val guideH = ((if (startPhase == ScanMode.EXPIRY_DATE) 96 else 160) * density).toInt()
+        val (guideW, guideH) = when (startPhase) {
+            ScanMode.EXPIRY_DATE -> Pair((resources.displayMetrics.widthPixels * 0.86f).toInt(), (96 * density).toInt())
+            ScanMode.IDENTIFY -> Pair((resources.displayMetrics.widthPixels * 0.78f).toInt(), (resources.displayMetrics.widthPixels * 0.78f).toInt())
+            else -> Pair((resources.displayMetrics.widthPixels * 0.80f).toInt(), (160 * density).toInt())
+        }
         root.addView(guide, FrameLayout.LayoutParams(guideW, guideH, Gravity.CENTER))
         guideView = guide
 
@@ -440,6 +455,7 @@ class MainActivity : NativeActivity() {
             text = when {
                 quick -> "Step 1/2 — Point at the barcode"
                 startPhase == ScanMode.EXPIRY_DATE -> "Point at the printed expiration date"
+                startPhase == ScanMode.IDENTIFY -> "Center produce or front label, then tap Capture"
                 else -> "Hold barcode steady inside the green frame"
             }
             setTextColor(Color.WHITE)
@@ -481,9 +497,7 @@ class MainActivity : NativeActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    leftMargin = (12 * density).toInt()
-                }
+                ).apply { leftMargin = (12 * density).toInt() }
                 setOnClickListener {
                     if (quickBarcodePhaseDone.compareAndSet(false, true)) {
                         safeCall("onBarcodeCancelledForSkip") { onBarcodeCancelled() }
@@ -493,6 +507,23 @@ class MainActivity : NativeActivity() {
             }
             skipButton = skipBtn
             btnRow.addView(skipBtn)
+        } else if (startPhase == ScanMode.IDENTIFY) {
+            val captureBtn = Button(this).apply {
+                text = "Capture"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#EE1B7455"))
+                setPadding((28 * density).toInt(), (10 * density).toInt(), (28 * density).toInt(), (10 * density).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = (12 * density).toInt() }
+                setOnClickListener {
+                    hintLabel?.text = "Analyzing..."
+                    captureIdentifyRequested.set(true)
+                }
+            }
+            skipButton = captureBtn
+            btnRow.addView(captureBtn)
         } else {
             skipButton = null
         }
@@ -617,6 +648,70 @@ class MainActivity : NativeActivity() {
                 } ?: return@setOnImageAvailableListener
 
                 val curMode = activeScanMode
+
+                if (curMode == ScanMode.IDENTIFY) {
+                    if (scanFinished.get() || !captureIdentifyRequested.compareAndSet(true, false)) {
+                        try { img.close() } catch (_: Throwable) {}
+                        return@setOnImageAvailableListener
+                    }
+                    val labeler = imageLabeler
+                    val recognizer = textRecognizer
+                    if (labeler == null || recognizer == null) {
+                        try { img.close() } catch (_: Throwable) {}
+                        notifyCancelForSession(ScanMode.IDENTIFY, quickBarcodeDone = false)
+                        runOnUiThread { closeScanner(notifyCancel = false) }
+                        return@setOnImageAvailableListener
+                    }
+                    if (!scanFinished.compareAndSet(false, true)) {
+                        try { img.close() } catch (_: Throwable) {}
+                        return@setOnImageAvailableListener
+                    }
+                    try {
+                        val inputImage = InputImage.fromMediaImage(img, rotationDeg)
+                        val pending = AtomicInteger(2)
+                        var labelsCsv = ""
+                        var ocrText = ""
+
+                        fun finishOne() {
+                            if (pending.decrementAndGet() == 0) {
+                                try { img.close() } catch (_: Throwable) {}
+                                Log.i(TAG, "Identify labels=$labelsCsv")
+                                runOnUiThread {
+                                    safeCall("onIdentifyResult") {
+                                        feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                        onIdentifyResult(labelsCsv, ocrText)
+                                    }
+                                    closeScanner(notifyCancel = false)
+                                }
+                            }
+                        }
+
+                        labeler.process(inputImage)
+                            .addOnSuccessListener { labels ->
+                                labelsCsv = labels.joinToString(",") { lbl ->
+                                    "${lbl.text.replace(',', ' ').replace(':', ' ')}:${String.format(Locale.US, "%.2f", lbl.confidence)}"
+                                }
+                            }
+                            .addOnFailureListener { e -> Log.e(TAG, "ML Kit labeler failed", e) }
+                            .addOnCompleteListener { finishOne() }
+
+                        recognizer.process(inputImage)
+                            .addOnSuccessListener { visionText ->
+                                ocrText = visionText.text
+                            }
+                            .addOnFailureListener { e -> Log.e(TAG, "ML Kit OCR failed during identify", e) }
+                            .addOnCompleteListener { finishOne() }
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Identify frame setup failed", t)
+                        try { img.close() } catch (_: Throwable) {}
+                        runOnUiThread {
+                            notifyCancelForSession(ScanMode.IDENTIFY, quickBarcodeDone = false)
+                            closeScanner(notifyCancel = false)
+                        }
+                    }
+                    return@setOnImageAvailableListener
+                }
+
                 val now = System.currentTimeMillis()
                 val minInterval = if (curMode == ScanMode.EXPIRY_DATE) 180L else 90L
                 if (scanFinished.get() || now - lastDecodeMs < minInterval || !decodeInFlight.compareAndSet(false, true)) {
@@ -852,6 +947,8 @@ class MainActivity : NativeActivity() {
         imageReader = null
         safeCall("closeTextRecognizer") { textRecognizer?.close() }
         textRecognizer = null
+        safeCall("closeImageLabeler") { imageLabeler?.close() }
+        imageLabeler = null
         safeCall("quitCameraThread") { cameraThread?.quitSafely() }
         cameraThread = null
         cameraHandler = null

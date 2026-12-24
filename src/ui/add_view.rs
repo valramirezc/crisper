@@ -1,9 +1,12 @@
 use crate::domain::{FridgeItem, FridgeZone, ItemCategory, ItemSource};
 use crate::input::barcode::{format_qty, lookup_barcode_with_keys, parse_manual_quantity};
-use crate::input::{PRODUCE_QUICK_PICKS, validate_check_digit};
+use crate::input::{
+    IdentifySuggestion, PRODUCE_QUICK_PICKS, build_identify_suggestions, validate_check_digit,
+};
 use crate::platform::{
     BarcodeScanEvent, is_android, open_numeric_date_picker, run_on_tokio, start_expiry_date_scan,
-    start_live_barcode_scan, start_quick_scan, wait_for_barcode_scan, wait_for_picked_date,
+    start_identify_scan, start_live_barcode_scan, start_quick_scan, wait_for_barcode_scan,
+    wait_for_identify_scan, wait_for_picked_date,
 };
 use crate::storage::CachedProduct;
 use crate::ui::app::{ActiveTab, use_app_state};
@@ -35,8 +38,13 @@ pub fn AddView() -> Element {
 
     let mut date_locked_by_scan = use_signal(|| false);
     let mut scan_status = use_signal(|| Option::<String>::None);
+    let mut barcode_not_found = use_signal(|| false);
     let mut scanning = use_signal(|| false);
     let mut looking_up = use_signal(|| false);
+
+    // Offline ML Kit identify suggestions
+    let mut identify_results = use_signal(Vec::<IdentifySuggestion>::new);
+    let mut identify_status = use_signal(|| Option::<String>::None);
 
     let current_mode = *mode.read();
 
@@ -55,6 +63,7 @@ pub fn AddView() -> Element {
                     .to_string(),
             );
         }
+        barcode_not_found.set(false);
         source.set(ItemSource::Barcode);
     };
 
@@ -65,6 +74,7 @@ pub fn AddView() -> Element {
             return;
         }
         let valid = validate_check_digit(&clean);
+        barcode_not_found.set(false);
 
         // 1. Fast offline SQLite cache
         let cached = {
@@ -111,7 +121,6 @@ pub fn AddView() -> Element {
                     zone.set(prod.category.default_zone());
                     qty.set(format_qty(prod.default_quantity));
                     unit.set(prod.unit.clone());
-                    // Never overwrite a real expiration date the user already scanned!
                     if !*date_locked_by_scan.read() {
                         expires_str.set(
                             (today + Duration::days(prod.default_shelf_days))
@@ -119,6 +128,7 @@ pub fn AddView() -> Element {
                                 .to_string(),
                         );
                     }
+                    barcode_not_found.set(false);
                     source.set(ItemSource::Barcode);
                     scan_status.set(Some(format!(
                         "Found ({}): {} (cached offline).",
@@ -127,17 +137,19 @@ pub fn AddView() -> Element {
                 }
                 Ok(None) => {
                     barcode_field.set(clean.clone());
+                    barcode_not_found.set(true);
                     source.set(ItemSource::Barcode);
                     scan_status.set(Some(
-                        "Barcode not found online. Fill the product name below — it will be saved locally for next time!"
+                        "Not found online. Use 'Identify with Camera' below or type the name — it will be cached for next time."
                             .to_string(),
                     ));
                 }
                 Err(_) => {
                     barcode_field.set(clean.clone());
+                    barcode_not_found.set(true);
                     source.set(ItemSource::Barcode);
                     scan_status.set(Some(
-                        "Offline or lookup unavailable. Enter the name below and Crisper will cache this barcode locally."
+                        "Offline or lookup unavailable. Use 'Identify with Camera' or type the name below."
                             .to_string(),
                     ));
                 }
@@ -146,11 +158,68 @@ pub fn AddView() -> Element {
         });
     });
 
+    let launch_identify_scan: Callback<()> = use_callback(move |()| {
+        if *scanning.read() {
+            return;
+        }
+        identify_results.set(Vec::new());
+        if start_identify_scan() {
+            scanning.set(true);
+            identify_status.set(Some("Camera open — frame the item and tap Capture...".to_string()));
+            spawn(async move {
+                let res = wait_for_identify_scan().await;
+                scanning.set(false);
+                match res {
+                    Some(raw) => {
+                        let suggestions = build_identify_suggestions(&raw.labels_csv, &raw.ocr_text, 4);
+                        if suggestions.is_empty() {
+                            identify_status.set(Some(
+                                "Couldn't recognize it clearly — try closer lighting or pick a quick chip below."
+                                    .to_string(),
+                            ));
+                        } else {
+                            // Auto-apply the top match so it's 1 step faster, and let user tap alternates
+                            let top = &suggestions[0];
+                            name.set(top.name.clone());
+                            category.set(top.category);
+                            zone.set(top.zone);
+                            qty.set(format_qty(top.default_quantity));
+                            unit.set(top.unit.clone());
+                            if !*date_locked_by_scan.read() {
+                                expires_str.set(
+                                    (today + Duration::days(top.shelf_days))
+                                        .format("%Y-%m-%d")
+                                        .to_string(),
+                                );
+                            }
+                            if barcode_field.read().trim().is_empty() {
+                                source.set(ItemSource::Manual);
+                            }
+                            identify_status.set(Some(format!(
+                                "Picked '{}' — tap another match or adjust quantity/expiry below.",
+                                top.name
+                            )));
+                            identify_results.set(suggestions);
+                        }
+                    }
+                    None => {
+                        identify_status.set(Some("Identify cancelled.".to_string()));
+                    }
+                }
+            });
+        } else {
+            identify_status.set(Some("Camera identification is available on Android.".to_string()));
+        }
+    });
+
     let launch_quick_scan: Callback<()> = use_callback(move |()| {
         if *scanning.read() {
             return;
         }
         date_locked_by_scan.set(false);
+        barcode_not_found.set(false);
+        identify_results.set(Vec::new());
+        identify_status.set(None);
         mode.set(AddMode::Barcode);
         source.set(ItemSource::Barcode);
         if start_quick_scan() {
@@ -158,7 +227,6 @@ pub fn AddView() -> Element {
             scan_status.set(Some(
                 "Quick Scan open — barcode first, then expiry date...".to_string(),
             ));
-            // Waiter 1: barcode arrives mid-session -> immediately look up product in background!
             spawn(async move {
                 match wait_for_barcode_scan().await {
                     BarcodeScanEvent::Found(code) => {
@@ -169,7 +237,6 @@ pub fn AddView() -> Element {
                     BarcodeScanEvent::Cancelled => {}
                 }
             });
-            // Waiter 2: expiry date OCR finishes session and closes camera
             spawn(async move {
                 if let Some(picked) = wait_for_picked_date().await {
                     date_locked_by_scan.set(true);
@@ -178,9 +245,7 @@ pub fn AddView() -> Element {
                 scanning.set(false);
             });
         } else {
-            scan_status.set(Some(
-                "Quick Scan is available on Android.".to_string(),
-            ));
+            scan_status.set(Some("Quick Scan is available on Android.".to_string()));
         }
     });
 
@@ -188,6 +253,7 @@ pub fn AddView() -> Element {
         if *scanning.read() {
             return;
         }
+        barcode_not_found.set(false);
         if start_live_barcode_scan() {
             scanning.set(true);
             scan_status.set(Some("Camera open — point at the barcode...".to_string()));
@@ -274,7 +340,10 @@ pub fn AddView() -> Element {
         qty.set("1".to_string());
         notes.set(String::new());
         date_locked_by_scan.set(false);
+        barcode_not_found.set(false);
         scan_status.set(None);
+        identify_results.set(Vec::new());
+        identify_status.set(None);
 
         if scan_next {
             launch_quick_scan.call(());
@@ -283,18 +352,63 @@ pub fn AddView() -> Element {
         }
     };
 
+    let sug_list = identify_results.read().clone();
+
     rsx! {
         if is_android() {
             div { class: "card",
-                div { class: "section-header",
-                    div {
-                        div { class: "section-title", "Quick Scan" }
-                        div { class: "muted", "One camera session: barcode first, then expiry date." }
-                    }
+                div { class: "section-title", "Smart Camera Capture" }
+                div { class: "muted", "Quick Scan reads barcode + expiry in one session. Identify works offline for produce or missing barcodes." }
+                div { class: "item-actions",
                     button {
                         class: "btn btn-primary",
                         onclick: move |_| launch_quick_scan.call(()),
                         if *scanning.read() { "Scanning..." } else { "Quick Scan" }
+                    }
+                    button {
+                        class: "btn",
+                        onclick: move |_| launch_identify_scan.call(()),
+                        "Identify Item"
+                    }
+                }
+            }
+        }
+
+        if identify_status.read().is_some() || !sug_list.is_empty() {
+            div { class: "card",
+                div { class: "section-title", "Offline Camera Matches" }
+                if let Some(st) = identify_status.read().clone() {
+                    div { class: "reason-chip", "{st}" }
+                }
+                for cand in sug_list {
+                    div { class: "score-row",
+                        button {
+                            class: "btn btn-sm",
+                            onclick: move |_| {
+                                name.set(cand.name.clone());
+                                category.set(cand.category);
+                                zone.set(cand.zone);
+                                qty.set(format_qty(cand.default_quantity));
+                                unit.set(cand.unit.clone());
+                                if !*date_locked_by_scan.read() {
+                                    expires_str.set(
+                                        (today + Duration::days(cand.shelf_days))
+                                            .format("%Y-%m-%d")
+                                            .to_string(),
+                                    );
+                                }
+                                identify_status.set(Some(format!(
+                                    "Selected '{}' — adjust quantity/expiry below and save.",
+                                    cand.name
+                                )));
+                            },
+                            "Use"
+                        }
+                        div { class: "field-col",
+                            div { class: "item-name", style: "font-size: 13px;", "{cand.name}" }
+                            div { class: "muted", "{cand.note}" }
+                        }
+                        span { class: "badge urgency-fresh", "{cand.confidence}%" }
                     }
                 }
             }
@@ -385,6 +499,15 @@ pub fn AddView() -> Element {
                     }
                     if let Some(status) = scan_status.read().clone() {
                         div { class: "reason-chip", "{status}" }
+                    }
+                    if is_android() && *barcode_not_found.read() {
+                        div { class: "item-actions",
+                            button {
+                                class: "btn btn-warn",
+                                onclick: move |_| launch_identify_scan.call(()),
+                                "Identify with Camera (keeps barcode)"
+                            }
+                        }
                     }
                 }
             },

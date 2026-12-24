@@ -15,6 +15,7 @@ long_description = "Track fridge expiration dates, prevent food waste, scan barc
 min_sdk = 26
 gradle_dependencies = [
     "com.google.mlkit:text-recognition:16.0.1",
+    "com.google.mlkit:image-labeling:17.0.9",
 ]
 
 [android.permissions]
